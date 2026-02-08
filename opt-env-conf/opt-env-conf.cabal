@@ -26,6 +26,8 @@ library
   exposed-modules:
       OptEnvConf
       OptEnvConf.Args
+      OptEnvConf.ArgsBackend
+      OptEnvConf.ArgsBackend.Builtin
       OptEnvConf.Capability
       OptEnvConf.Casing
       OptEnvConf.Check

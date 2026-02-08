@@ -137,6 +137,8 @@ module OptEnvConf
     commaSeparatedSet,
 
     -- * Re-exports, just in case
+    module OptEnvConf.ArgsBackend,
+    module OptEnvConf.ArgsBackend.Builtin,
     module OptEnvConf.Casing,
     module OptEnvConf.Doc,
     module OptEnvConf.Nix,
@@ -151,6 +153,8 @@ module OptEnvConf
 where
 
 import Control.Applicative
+import OptEnvConf.ArgsBackend
+import OptEnvConf.ArgsBackend.Builtin
 import OptEnvConf.Capability
 import OptEnvConf.Casing
 import OptEnvConf.Completer

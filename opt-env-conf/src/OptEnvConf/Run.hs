@@ -7,9 +7,12 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeFamilies #-}
 
 module OptEnvConf.Run
-  ( runParserOn,
+  ( -- * Running parsers
+    runParserOn,
+    runParserOnWith,
     runHelpParser,
   )
 where
@@ -35,7 +38,9 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Traversable
 import GHC.Stack (SrcLoc)
-import OptEnvConf.Args as Args
+import OptEnvConf.Args (Args, Dashed, renderDashed)
+import OptEnvConf.ArgsBackend
+import OptEnvConf.ArgsBackend.Builtin
 import OptEnvConf.Capability
 import OptEnvConf.Doc
 import OptEnvConf.EnvMap (EnvMap (..))
@@ -44,7 +49,7 @@ import OptEnvConf.Error
 import OptEnvConf.NonDet
 import OptEnvConf.Output
 import OptEnvConf.Parser
-import OptEnvConf.Reader
+import OptEnvConf.Reader (Reader, runReader)
 import OptEnvConf.Setting
 import OptEnvConf.Validation
 import System.IO
@@ -52,6 +57,9 @@ import Text.Colour
 
 -- | Run a parser on given arguments and environment instead of getting them
 -- from the current process.
+--
+-- This uses the built-in argument parser. For using a custom backend,
+-- see 'runParserOnWith'.
 runParserOn ::
   Capabilities ->
   -- DebugMode
@@ -61,7 +69,25 @@ runParserOn ::
   EnvMap ->
   Maybe JSON.Object ->
   IO (Either (NonEmpty ParseError) a)
-runParserOn capabilities mDebugMode parser args envVars mConfig = do
+runParserOn = runParserOnWith defaultBuiltinBackend
+
+-- | Run a parser with a custom argument parsing backend.
+--
+-- This allows swapping out the built-in argument parser with alternatives
+-- like optparse-applicative while keeping environment variable and
+-- configuration file parsing unchanged.
+runParserOnWith ::
+  (ArgsBackend backend) =>
+  backend ->
+  Capabilities ->
+  -- DebugMode
+  Maybe TerminalCapabilities ->
+  Parser a ->
+  ArgsState backend ->
+  EnvMap ->
+  Maybe JSON.Object ->
+  IO (Either (NonEmpty ParseError) a)
+runParserOnWith backend capabilities mDebugMode parser args envVars mConfig = do
   let ppState =
         PPState
           { ppStateArgs = args,
@@ -69,7 +95,8 @@ runParserOn capabilities mDebugMode parser args envVars mConfig = do
           }
   let ppEnv =
         PPEnv
-          { ppEnvEnv = envVars,
+          { ppEnvBackend = backend,
+            ppEnvEnv = envVars,
             ppEnvConf = mConfig,
             ppEnvDebug = mDebugMode,
             ppEnvIndent = 0
@@ -77,7 +104,8 @@ runParserOn capabilities mDebugMode parser args envVars mConfig = do
   let go' = do
         result <- go parser
         leftoverArgs <- gets ppStateArgs
-        case recogniseLeftovers leftoverArgs of
+        bkend <- asks ppEnvBackend
+        case recogniseLeftovers bkend leftoverArgs of
           Nothing -> pure result
           Just leftovers -> ppError Nothing $ ParseErrorUnrecognised leftovers
   mTup <- runPPLazy go' ppState ppEnv
@@ -104,8 +132,9 @@ runParserOn capabilities mDebugMode parser args envVars mConfig = do
          in goNexts nexts
   where
     go ::
+      (ArgsBackend backend) =>
       Parser a ->
-      PP a
+      PP backend a
     go = \case
       ParserPure a -> do
         debug [syntaxChunk "pure value"]
@@ -202,10 +231,10 @@ runParserOn capabilities mDebugMode parser args envVars mConfig = do
         debug [syntaxChunk "Commands", ": ", mSrcLocChunk mLoc]
         forM_ mDefault $ \d -> debug ["default:", chunk $ T.pack $ show d]
         ppIndent $ do
-          mS <- ppArg
+          result <- ppArg [str]
           let docsForErrors = map (void . commandParserDocs) cs
-          case mS of
-            Nothing -> do
+          case result of
+            ArgsNotFound -> do
               debug ["No argument found for choosing a command."]
               let mDefaultCommand = do
                     d <- mDefault
@@ -215,7 +244,20 @@ runParserOn capabilities mDebugMode parser args envVars mConfig = do
                 Just dc -> do
                   debug ["Choosing default command: ", commandChunk (commandArg dc)]
                   go $ commandParser dc
-            Just s -> do
+            ArgsNotAttempted -> do
+              debug ["No argument found for choosing a command."]
+              let mDefaultCommand = do
+                    d <- mDefault
+                    find ((== d) . commandArg) cs
+              case mDefaultCommand of
+                Nothing -> ppError mLoc $ ParseErrorMissingCommand docsForErrors
+                Just dc -> do
+                  debug ["Choosing default command: ", commandChunk (commandArg dc)]
+                  go $ commandParser dc
+            ArgsError _ -> do
+              -- This shouldn't happen with str reader
+              ppError mLoc $ ParseErrorMissingCommand docsForErrors
+            ArgsFound s -> do
               case find ((== s) . commandArg) cs of
                 Nothing -> ppError mLoc $ ParseErrorUnrecognisedCommand s docsForErrors
                 Just c -> do
@@ -240,8 +282,7 @@ runParserOn capabilities mDebugMode parser args envVars mConfig = do
         -- Any argument parsing needs to still try to consume the relevant arguments, so we need to put
         -- this helper function after that instead of arround the whole setting parsing.
         -- After all the arguments, options, and switches have been tried, the rest can have a blanket 'cap'.
-        let cap :: forall r. PP r -> PP r
-            cap = withCapabilities mLoc settingRequiredCapabilities capabilities
+        let cap = withCapabilities mLoc settingRequiredCapabilities capabilities
 
         ppIndent $ do
           let markParsed = do
@@ -258,26 +299,26 @@ runParserOn capabilities mDebugMode parser args envVars mConfig = do
                   )
                   mLoc
           let mOptDoc = settingOptDoc set
+
           mArg <-
             if settingTryArgument
               then do
                 -- Require readers before finding the argument so the parser
                 -- always fails if it's missing a reader.
-                rs <- requireReaders settingReaders
-                mS <- ppArg
-                case mS of
-                  Nothing -> do
+                _ <- requireReaders settingReaders
+                result <- ppArg settingReaders
+                case result of
+                  ArgsNotAttempted -> do
+                    debug ["could not set based on argument: no readers"]
+                    pure NotRun
+                  ArgsNotFound -> do
                     debug ["could not set based on argument: no argument"]
                     pure NotFound
-                  Just argStr -> cap $
-                    case tryReaders rs argStr of
-                      Left errs -> ppError mLoc $ ParseErrorArgumentRead mOptDoc errs
-                      Right a -> do
-                        debug
-                          [ "set based on argument: ",
-                            chunk $ T.pack $ show argStr
-                          ]
-                        pure $ Found a
+                  ArgsError errs -> cap $
+                    ppError mLoc $ ParseErrorArgumentRead mOptDoc (errs :| [])
+                  ArgsFound a -> cap $ do
+                    debug ["set based on argument"]
+                    pure $ Found a
               else pure NotRun
 
           case mArg of
@@ -287,16 +328,18 @@ runParserOn capabilities mDebugMode parser args envVars mConfig = do
             _ -> do
               mSwitch <- case settingSwitchValue of
                 Nothing -> pure NotRun
-                Just a -> do
-                  mS <- ppSwitch settingDasheds
-                  case mS of
-                    Nothing -> do
+                Just switchVal -> do
+                  result <- ppSwitch settingDasheds switchVal
+                  case result of
+                    ArgsNotAttempted -> pure NotRun
+                    ArgsNotFound -> do
                       debug
                         [ "could not set based on switch, no switch: ",
                           chunk $ T.pack $ show $ map renderDashed settingDasheds
                         ]
                       pure NotFound
-                    Just () -> cap $ do
+                    ArgsError _ -> pure NotFound -- Switches don't have parse errors
+                    ArgsFound a -> cap $ do
                       debug ["set based on switch."]
                       pure $ Found a
 
@@ -310,24 +353,23 @@ runParserOn capabilities mDebugMode parser args envVars mConfig = do
                       then do
                         -- Require readers before finding the option so the parser
                         -- always fails if it's missing a reader.
-                        rs <- requireReaders settingReaders
-                        mS <- ppOpt settingDasheds
-                        case mS of
-                          Nothing -> do
+                        _ <- requireReaders settingReaders
+                        result <- ppOpt settingDasheds settingReaders
+                        case result of
+                          ArgsNotAttempted -> do
+                            debug ["could not set based on options: no readers or dasheds"]
+                            pure NotRun
+                          ArgsNotFound -> do
                             debug
                               [ "could not set based on options, no option: ",
                                 chunk $ T.pack $ show $ map renderDashed settingDasheds
                               ]
                             pure NotFound
-                          Just optionStr -> cap $
-                            case tryReaders rs optionStr of
-                              Left err -> ppError mLoc $ ParseErrorOptionRead mOptDoc err
-                              Right a -> do
-                                debug
-                                  [ "set based on option: ",
-                                    chunk $ T.pack $ show optionStr
-                                  ]
-                                pure $ Found a
+                          ArgsError errs -> cap $
+                            ppError mLoc $ ParseErrorOptionRead mOptDoc (errs :| [])
+                          ArgsFound a -> cap $ do
+                            debug ["set based on option"]
+                            pure $ Found a
                       else pure NotRun
 
                   case mOpt of
@@ -422,11 +464,11 @@ runParserOn capabilities mDebugMode parser args envVars mConfig = do
                                         Just a -> Found a
                                   let goConfSets (confSet :| rest) = case NE.nonEmpty rest of
                                         Nothing -> toRes <$> goConfSet confSet
-                                        Just ne -> do
+                                        Just neRest -> do
                                           res <- goConfSet confSet
                                           case res of
                                             Just a -> pure $ Found a
-                                            Nothing -> goConfSets ne
+                                            Nothing -> goConfSets neRest
                                   goConfSets confSets
                           case mConf of
                             Found a -> do
@@ -457,8 +499,8 @@ withCapabilities ::
   Maybe SrcLoc ->
   Set Capability ->
   Capabilities ->
-  PP a ->
-  PP a
+  PP backend a ->
+  PP backend a
 withCapabilities mLoc requiredCapabilities capabilities func =
   case missingCapabilities capabilities requiredCapabilities of
     Just missings -> do
@@ -473,7 +515,7 @@ data ParseResult a
   | NotFound
   | Found a
 
-requireReaders :: [Reader a] -> PP (NonEmpty (Reader a))
+requireReaders :: [Reader a] -> PP backend (NonEmpty (Reader a))
 requireReaders rs = case NE.nonEmpty rs of
   Nothing -> ppError Nothing ParseErrorNoReaders
   Just ne -> pure ne
@@ -505,7 +547,8 @@ runHelpParser mDebugMode args parser = do
           }
   let ppEnv =
         PPEnv
-          { ppEnvEnv = EnvMap.empty,
+          { ppEnvBackend = defaultBuiltinBackend,
+            ppEnvEnv = EnvMap.empty,
             ppEnvConf = Nothing,
             ppEnvDebug = mDebugMode,
             ppEnvIndent = 0
@@ -518,9 +561,9 @@ runHelpParser mDebugMode args parser = do
       Success mDocs -> Right mDocs
   where
     -- We try to parse the commands as deep as possible and ignore everything else.
-    go' :: [String] -> Parser a -> PP (Maybe ([String], CommandDoc (Maybe SetDoc)))
+    go' :: [String] -> Parser a -> PP BuiltinArgsBackend (Maybe ([String], CommandDoc (Maybe SetDoc)))
     go' path =
-      let go :: Parser a -> PP (Maybe ([String], CommandDoc (Maybe SetDoc)))
+      let go :: Parser a -> PP BuiltinArgsBackend (Maybe ([String], CommandDoc (Maybe SetDoc)))
           go = go' path
        in \case
             ParserPure _ -> do
@@ -578,12 +621,18 @@ runHelpParser mDebugMode args parser = do
               debug [syntaxChunk "Commands", ": ", mSrcLocChunk mLoc]
               forM_ mDefault $ \d -> debug ["default:", chunk $ T.pack $ show d]
               ppIndent $ do
-                mS <- ppArg
-                case mS of
-                  Nothing -> do
+                result <- ppArg [str]
+                case result of
+                  ArgsNotFound -> do
                     debug ["No argument found for choosing a command."]
                     pure Nothing
-                  Just s -> do
+                  ArgsNotAttempted -> do
+                    debug ["No argument found for choosing a command."]
+                    pure Nothing
+                  ArgsError _ -> do
+                    debug ["Error parsing argument for choosing a command."]
+                    pure Nothing
+                  ArgsFound s -> do
                     case find ((== s) . commandArg) cs of
                       Nothing -> do
                         debug ["Argument found, but no matching command: ", chunk $ T.pack $ show s]
@@ -595,39 +644,39 @@ runHelpParser mDebugMode args parser = do
                           Nothing -> Just (reverse path, commandParserDocs c)
                           Just res -> pure res
 
-newtype PP a = PP (ReaderT PPEnv (ValidationT ParseError (StateT PPState (NonDetT IO))) a)
+newtype PP backend a = PP (ReaderT (PPEnv backend) (ValidationT ParseError (StateT (PPState backend) (NonDetT IO))) a)
   deriving
     ( Functor,
       Applicative,
       Selective,
       Monad,
       MonadIO,
-      MonadReader PPEnv,
-      MonadState PPState
+      MonadReader (PPEnv backend),
+      MonadState (PPState backend)
     )
 
 runPP ::
-  PP a ->
-  PPState ->
-  PPEnv ->
-  IO [(Validation ParseError a, PPState)]
+  PP backend a ->
+  PPState backend ->
+  PPEnv backend ->
+  IO [(Validation ParseError a, PPState backend)]
 runPP (PP p) args envVars =
   runNonDetT (runStateT (runValidationT (runReaderT p envVars)) args)
 
 runPPLazy ::
-  PP a ->
-  PPState ->
-  PPEnv ->
+  PP backend a ->
+  PPState backend ->
+  PPEnv backend ->
   IO
     ( Maybe
-        ( (Validation ParseError a, PPState),
-          NonDetT IO (Validation ParseError a, PPState)
+        ( (Validation ParseError a, PPState backend),
+          NonDetT IO (Validation ParseError a, PPState backend)
         )
     )
 runPPLazy (PP p) args envVars =
   runNonDetTLazy (runStateT (runValidationT (runReaderT p envVars)) args)
 
-tryPP :: PP a -> PP (Maybe a)
+tryPP :: PP backend a -> PP backend (Maybe a)
 tryPP pp = do
   s <- get
   e <- ask
@@ -643,26 +692,27 @@ tryPP pp = do
       put s' -- Only set state if parsing succeeded.
       pure $ Just a
 
-ppNonDet :: NonDetT IO a -> PP a
+ppNonDet :: NonDetT IO a -> PP backend a
 ppNonDet = PP . lift . lift . lift
 
-ppNonDetList :: [a] -> PP a
+ppNonDetList :: [a] -> PP backend a
 ppNonDetList = ppNonDet . liftNonDetTList
 
-data PPState = PPState
-  { ppStateArgs :: !Args,
+data PPState backend = PPState
+  { ppStateArgs :: !(ArgsState backend),
     ppStateParsedSettings :: !(Map SettingHash SrcLoc)
   }
 
-data PPEnv = PPEnv
-  { ppEnvEnv :: !EnvMap,
+data PPEnv backend = PPEnv
+  { ppEnvBackend :: !backend,
+    ppEnvEnv :: !EnvMap,
     ppEnvConf :: !(Maybe JSON.Object),
     -- Nothing means "not debug mode"
     ppEnvDebug :: !(Maybe TerminalCapabilities),
     ppEnvIndent :: !Int
   }
 
-debug :: [Chunk] -> PP ()
+debug :: [Chunk] -> PP backend ()
 debug chunks = do
   debugMode <- asks ppEnvDebug
   forM_ debugMode $ \tc -> do
@@ -676,50 +726,56 @@ debug chunks = do
           ++ [ "\n"
              ]
 
-ppIndent :: PP a -> PP a
+ppIndent :: PP backend a -> PP backend a
 ppIndent =
   local
     (\e -> e {ppEnvIndent = succ (ppEnvIndent e)})
 
-ppArg :: PP (Maybe String)
-ppArg = do
+ppArg :: (ArgsBackend backend) => [Reader a] -> PP backend (ArgsResult a)
+ppArg readers = do
+  backend <- asks ppEnvBackend
   args <- gets ppStateArgs
   debug ["Trying to consume an argument"]
-  let consumePossibilities = Args.consumeArgument args
+  consumePossibilities <- liftIO $ parseArg backend readers args
   if null consumePossibilities
     then debug ["Found no consume possibilities."]
     else do
       debug ["Found these possibilities to consume an argument:"]
-      forM_ consumePossibilities $ \p ->
-        debug [chunk $ T.pack $ show p]
-  p@(mA, args') <- ppNonDetList consumePossibilities
-  debug ["Considering this posibility: ", chunk $ T.pack $ show p]
+      forM_ consumePossibilities $ \(res, _) ->
+        debug [chunk $ T.pack $ showArgsResultConstructor res]
+  (result, args') <- ppNonDetList consumePossibilities
+  debug ["Considering this possibility: ", chunk $ T.pack $ showArgsResultConstructor result]
   modify' (\s -> s {ppStateArgs = args'})
-  pure mA
+  pure result
 
-ppOpt :: [Dashed] -> PP (Maybe String)
-ppOpt ds = do
+-- | Show the constructor name of an ArgsResult without needing Show a
+showArgsResultConstructor :: ArgsResult a -> String
+showArgsResultConstructor ArgsNotAttempted = "ArgsNotAttempted"
+showArgsResultConstructor ArgsNotFound = "ArgsNotFound"
+showArgsResultConstructor (ArgsFound _) = "ArgsFound <value>"
+showArgsResultConstructor (ArgsError err) = "ArgsError: " ++ err
+
+ppOpt :: (ArgsBackend backend) => [Dashed] -> [Reader a] -> PP backend (ArgsResult a)
+ppOpt ds readers = do
+  backend <- asks ppEnvBackend
   args <- gets ppStateArgs
-  case Args.consumeOption ds args of
-    Nothing -> pure Nothing
-    Just (a, args') -> do
-      modify' (\s -> s {ppStateArgs = args'})
-      pure (Just a)
+  (result, args') <- liftIO $ parseOpt backend ds readers args
+  modify' (\s -> s {ppStateArgs = args'})
+  pure result
 
-ppSwitch :: [Dashed] -> PP (Maybe ())
-ppSwitch ds = do
+ppSwitch :: (ArgsBackend backend) => [Dashed] -> a -> PP backend (ArgsResult a)
+ppSwitch ds val = do
+  backend <- asks ppEnvBackend
   args <- gets ppStateArgs
-  case Args.consumeSwitch ds args of
-    Nothing -> pure Nothing
-    Just args' -> do
-      modify' (\s -> s {ppStateArgs = args'})
-      pure (Just ())
+  (result, args') <- liftIO $ parseSwitch backend ds val args
+  modify' (\s -> s {ppStateArgs = args'})
+  pure result
 
-ppErrors' :: NonEmpty ParseError -> PP a
+ppErrors' :: NonEmpty ParseError -> PP backend a
 ppErrors' = PP . lift . ValidationT . lift . pure . Failure
 
-ppErrors :: Maybe SrcLoc -> NonEmpty ParseErrorMessage -> PP a
+ppErrors :: Maybe SrcLoc -> NonEmpty ParseErrorMessage -> PP backend a
 ppErrors mLoc = ppErrors' . NE.map (ParseError mLoc)
 
-ppError :: Maybe SrcLoc -> ParseErrorMessage -> PP a
+ppError :: Maybe SrcLoc -> ParseErrorMessage -> PP backend a
 ppError mLoc = ppErrors mLoc . NE.singleton
